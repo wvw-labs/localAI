@@ -28,7 +28,7 @@ mcp = MCPServer("llms")
 # --------------------------------------------------------------------------
 # Config
 # --------------------------------------------------------------------------
-BASE_URL = os.environ.get("LLAMA_BASE_URL", "http://172.17.0.1:8080").rstrip("/")
+BASE_URL = os.environ.get("LLAMA_BASE_URL", "http://llama:8080").rstrip("/")
 CHAT_ENDPOINT = f"{BASE_URL}/v1/chat/completions"
 TOOLS_ENDPOINT = f"{BASE_URL}/tools"
 MODEL = os.environ.get("LLAMA_MODEL")  # only needed in llama.cpp router mode

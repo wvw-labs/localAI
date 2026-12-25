@@ -1,0 +1,17 @@
+# Modelldateien (gross, kommen per wget aus dem Download-Kapitel der README)
+models/**/*.gguf
+
+# Laufzeit-Verzeichnisse
+cache/
+cache2/
+workspace/
+
+# Geklonnte Engine-Repos (werden von update.sh angelegt/aktualisiert)
+llama.cpp-custom/
+llamAmpere-custom/
+
+# Downgeladene Pakete
+*.deb
+
+# Python-Bytecode
+__pycache__/

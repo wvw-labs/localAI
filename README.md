@@ -401,6 +401,7 @@ In den folgenden Abschnitten wird Schritt für Schritt eine Docker Compose Umgeb
 
 ```
 .
+├── .gitignore                                          # Ignores Modelle, Caches, Workspace und geklonte Engine-Repos
 ├── ai-tools                                            # Eigenes Container Image mit Tools für das LLM
 │   ├── Dockerfile
 │   └── entrypoint.sh
@@ -788,7 +789,7 @@ x-llama-env: &llama-env
   LLAMA_ARG_JINJA: "1"
   LLAMA_ARG_CHAT_TEMPLATE_FILE: /models/qwen4_chat_template.jinja
   LLAMA_ARG_TOOLS: all
-  LLAMA_ARG_MCP_SERVERS_CONFIG: /workspace/mcp/mcp.json
+  LLAMA_ARG_MCP_SERVERS_CONFIG: /mcp/mcp.json
   LLAMA_ARG_AGENT: "1"
   LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS: "1"
 
@@ -826,6 +827,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./workspace:/workspace
       - ./models:/models
+      - ./mcp:/mcp:ro
       - ./cache:/cache
     environment:
       <<: *llama-env
@@ -851,10 +853,13 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./workspace:/workspace
       - ./models:/models
+      - ./mcp:/mcp:ro
       - ./cache2:/cache
     environment:
       <<: *llama-env
       LLAMA_ARG_TOOLS_RUNTIME: docker-container:localai-tools2-1
+      # llms-MCP-Server der zweiten Instanz auf die eigene API zeigen lassen
+      LLAMA_BASE_URL: http://llama2:8080
 
   tools2:
     <<: *tools
@@ -947,6 +952,36 @@ Die Sampling-Werte (`TEMPERATURE`, `TOP_P`, `TOP_K`, `MIN_P`) sind auf determini
 Eine Ausnahme gibt es: Für `--cache-disk-limit` existiert keine Env-Variable.
 Deshalb steht in der `compose.yaml` die `command`-Zeile `command: ["--cache-disk-limit", "0"]`, die den Disk-Cache komplett abschaltet, damit der lange Kontext nicht auf die Platte geschrieben wird.
 
+## Netzwerk und Sicherheit
+
+Die `compose.yaml` bindet die Ports bewusst an alle Schnittstellen:
+
+```yaml
+    ports:
+      - "0.0.0.0:8080:8080"
+```
+
+Zusätzlich steht `LLAMA_ARG_TOOLS: all` mit `LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS: "1"`: Der Server ist komplett offen — ohne Token, ohne Passwort.
+Das ist so gewollt: So können andere Rechner im internen LAN direkt auf das Web-UI des `llama-server` zugreifen, ohne Tunnel oder Gegenconfig.
+Heißt umgekehrt: Jeder im LAN kann das Modell nutzen und über `/tools` Kommandos im `tools`-Container ausführen.
+
+Wer das nicht will, beschränkt den Bind auf den Loopback:
+
+```yaml
+    ports:
+      - "127.0.0.1:8080:8080"
+```
+
+Und greift über einen SSH-Tunnel auf den Server zu:
+
+```bash
+ssh -L 8080:localhost:8080 user@server
+# danach im lokalen Browser: http://localhost:8080
+```
+
+Zu beachten: `llama-tui` und `llama-stats` laufen im `tools`-Container und erreichen die Server über das Docker-Netz (`llama:8080`, `llama2:8080`) — für die ist keine öffentliche Bindung nötig.
+Empfohlen ist deshalb: auf dem headless Server per SSH und tmux arbeiten (`tmux_ai.sh`) und die Ports privat halten; `0.0.0.0` nur, wenn echte LAN-Zugriffe aufs Web-UI gewünscht sind.
+
 ## Die MCP-Tools
 
 MCP (Model Context Protocol) verbindet den `llama-server` mit externen Werkzeugen.
@@ -954,26 +989,29 @@ Jeder MCP-Server läuft als eigener Prozess, der über `stdio` (Standard Input/O
 Der `llama-server` startet diese Prozesse selbst und leitet die Werkzeug-Aufrufe des Modells hinüber.
 
 Konfiguriert werden sie in der Datei `mcp/mcp.json`, die über `LLAMA_ARG_MCP_SERVERS_CONFIG` eingebunden wird.
+Der Projektordner `mcp/` hängt in den llama-Containern schreibgeschützt unter `/mcp` (`./mcp:/mcp:ro`) — bewusst außerhalb von `/workspace`, damit das Modell die eigene Konfiguration und die Server-Skripte nicht verändern kann.
 Jeder Eintrag beschreibt einen Server mit Startbefehl und Zeitlimit:
 
 ```json
 "ccc": {
     "command": "/usr/bin/python3",
-    "args": ["/workspace/mcp/ccc.py"],
+    "args": ["/mcp/ccc.py"],
     "timeout_ms": 30000
 }
 ```
 
+Die Zeitlimits müssen zu den Werkzeugen passen: `ask_qwen` im `llms`-Server gibt sich bis zu 120 Sekunden Zeit (`ASK_TIMEOUT`), deshalb hat der `llms`-Eintrag in `mcp.json` 150000 ms — die übrigen Server antworten schnell und bleiben bei 30000 ms.
+
 Im Projekt sind fünf Server vorkonfiguriert:
 
-- **ccc** (`mcp/ccc.py`) — durchsucht media.ccc.de nach Tech-Vorträgen der Chaostage.
+- **ccc** (`mcp/ccc.py`) — durchsucht media.ccc.de nach Tech-Vorträgen des Chaos Computer Club.
 - **skills** (`mcp/skills.py`) — macht die Skills aus `mcp/skills` als Werkzeug verfügbar. Jedes Skill ist eine Markdown-Datei mit Anleitung, die das Modell bei passenden Aufgaben nachschlägt. Zusätzliche Skills aus dem Anthropic-Repo installiert `install-skills.sh -d mcp/skills` (siehe Kapitel „Hilfsskripte").
 - **llms** (`mcp/llms.py`) — startet autonomous Agent-Aufgaben abseits des laufenden Chats. Ein Worker-Prozess führt das Modell mit Tools bis zur endgültigen Antwort und legt den Zustand als JSON pro Aufgabe ab, überlebt also auch einen Neustart des MCP-Servers.
 - **virtualbox** (`mcp/virtualbox.py`) — spricht die VirtualBox SOAP-API an, um VMs zu verwalten. URL und Zugangsdaten werden als Umgebungsvariablen übergeben.
 - **lightpanda** — der Headless-Browser, der fest im llama-Image installiert ist (`lightpanda mcp`). Er ist speziell für den KI-Einsatz gebaut und liefert Seiten als sauberes Markdown.
 
 Die eigenen Python-Server nutzen das `mcp`-Paket, das im llama-Image per pip installiert wird.
-Sie hängen am `/workspace`-Mount, sehen also dieselben Dateien wie das Modell und der `tools`-Container.
+Sie liegen im Container unter `/mcp` (read-only); auf dem Host entspricht das dem Projektordner `mcp/`.
 
 Die reinen Werkzeug-Aufrufe des Modells (Shell-Befehle, Datei-Zugriff, Suche) laufen nicht über MCP, sondern über den `tools`-Container (`LLAMA_ARG_TOOLS_RUNTIME`).
 Der bringt alle Werkzeuge mit, die im einleitenden Abschnitt aufgelistet sind: `jq`, `yq`, `ripgrep`, `pdftotext`, MarkItDown, Datenbank-Clients, Python, Git und den Build-essential-Stack.
@@ -1005,9 +1043,11 @@ Das Projekt liefert drei Skripte mit, die alle im Projektverzeichnis (wo die `co
 `tmux_ai.sh` startet eine tmux-Sitzung namens `localai` mit fünf Panes, wenn die Container laufen:
 
 - oben links: Shell im `tools`-Container + `llama-tui http://llama:8080` (Chat auf GPU 0)
-- oben rechts: Shell im `tools`-Container + `llama-tui http://llama:8081` (Chat auf GPU 1)
+- oben rechts: Shell im `tools`-Container + `llama-tui http://llama2:8080` (Chat auf GPU 1)
 - unten links: `nvtop` (GPU-Auslastung)
-- unten rechts: `llama-stats http://llama:8080` und `llama-stats http://llama:8081` (Server-Metriken)
+- unten rechts: `llama-stats http://llama:8080` und `llama-stats http://llama2:8080` (Server-Metriken)
+
+Innerhalb des Docker-Netzes heißt die zweite Instanz `llama2` und lauscht intern auf 8080; der Host-Port 8081 ist nur für den Zugriff von außen gemappt.
 
 `tmux` ist nicht auf KDE neon vorinstalliert und muss erst nachinstalliert werden:
 
@@ -1042,7 +1082,7 @@ Also: einmal ausführen, um Repo-Stand, Basis-Images und eigene Images zu aktual
 ./install-skills.sh -d mcp/skills      # Zielordner wählen
 ```
 
-Wichtig für dieses Projekt: Der MCP-Server `skills.py` liest nur `/workspace/mcp/skills` (im Container). Damit die Skills dem Modell auch wirklich als Werkzeug zur Verfügung stehen, muss das Ziel auf den Projekt-Ordner zeigen:
+Wichtig für dieses Projekt: Der MCP-Server `skills.py` liest nur `/mcp/skills` (im Container, entspricht `mcp/skills` im Projektordner). Damit die Skills dem Modell auch wirklich als Werkzeug zur Verfügung stehen, muss das Ziel auf den Projekt-Ordner zeigen:
 
 ```bash
 ./install-skills.sh -d mcp/skills docx xlsx pptx pdf

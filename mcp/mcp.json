@@ -3,30 +3,30 @@
         "ccc": {
             "command": "/usr/bin/python3",
             "args": [
-                "/workspace/mcp/ccc.py"
+                "/mcp/ccc.py"
             ],
             "timeout_ms": 30000
         },
         "skills": {
             "command": "/usr/bin/python3",
             "args": [
-                "/workspace/mcp/skills.py",
-                "/workspace/mcp/skills"
+                "/mcp/skills.py",
+                "/mcp/skills"
             ],
             "timeout_ms": 30000
         },
         "llms": {
             "command": "/usr/bin/python3",
             "args": [
-                "/workspace/mcp/llms.py"
+                "/mcp/llms.py"
             ],
-            "timeout_ms": 30000
+            "timeout_ms": 150000
         },
         "virtualbox": {
             "command": "bash",
             "args": [
                 "-c",
-                "VBOX_URL=http://host.docker.internal:18083/ VBOX_USER=tux VBOX_PASSWORD=secret /usr/bin/python3 /workspace/mcp/virtualbox.py"
+                "VBOX_URL=http://host.docker.internal:18083/ VBOX_USER=tux VBOX_PASSWORD=secret /usr/bin/python3 /mcp/virtualbox.py"
             ],
             "timeout_ms": 30000
         },

@@ -56,7 +56,7 @@ x-llama-env: &llama-env
   LLAMA_ARG_JINJA: "1"
   LLAMA_ARG_CHAT_TEMPLATE_FILE: /models/qwen4_chat_template.jinja
   LLAMA_ARG_TOOLS: all
-  LLAMA_ARG_MCP_SERVERS_CONFIG: /workspace/mcp/mcp.json
+  LLAMA_ARG_MCP_SERVERS_CONFIG: /mcp/mcp.json
   LLAMA_ARG_AGENT: "1"
   LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS: "1"
 
@@ -94,6 +94,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./workspace:/workspace
       - ./models:/models
+      - ./mcp:/mcp:ro
       - ./cache:/cache
     environment:
       <<: *llama-env
@@ -119,10 +120,13 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./workspace:/workspace
       - ./models:/models
+      - ./mcp:/mcp:ro
       - ./cache2:/cache
     environment:
       <<: *llama-env
       LLAMA_ARG_TOOLS_RUNTIME: docker-container:localai-tools2-1
+      # llms-MCP-Server der zweiten Instanz auf die eigene API zeigen lassen
+      LLAMA_BASE_URL: http://llama2:8080
 
   tools2:
     <<: *tools

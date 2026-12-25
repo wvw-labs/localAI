@@ -12,13 +12,13 @@ SKILLS_DIR = Path(
 mcp = MCPServer("skills")
 
 def find_skills() -> dict[str, Path]:
-    """name -> file. Supports skills/foo.md and skills/foo/SKILL.md."""
+    """name -> file. Only skills/<name>/SKILL.md counts; loose .md files
+    (like REFERENCE.md or FORMS.md inside a skill) are ignored."""
     skills = {}
     if not SKILLS_DIR.exists():
         return skills
-    for p in sorted(SKILLS_DIR.rglob("*.md")):
-        name = p.parent.name if p.name.upper() == "SKILL.MD" else p.stem
-        skills[name] = p
+    for p in sorted(SKILLS_DIR.glob("*/SKILL.md")):
+        skills[p.parent.name] = p
     return skills
 
 def describe(path: Path) -> str:
