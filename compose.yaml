@@ -1,0 +1,152 @@
+name: localai
+
+# ---------- gemeinsame Vorlagen ----------
+x-llama: &llama
+  image: llamampere
+  working_dir: /workspace
+  ipc: host
+  restart: unless-stopped
+  init: true
+  ulimits:
+    memlock: -1
+  group_add:
+    - video
+    - 986
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  # In der README von llama.cpp gibt es für --cache-disk-limit keine Env-Variable
+  command: ["--cache-disk-limit", "0"]
+
+x-llama-env: &llama-env
+  DOCKER_HOST: unix:///var/run/docker.sock
+
+  # jeder Container sieht nur seine eigene Karte, und die heiSSt darin immer CUDA0
+  LLAMA_ARG_DEVICE: "CUDA0"
+  LLAMA_ARG_SPLIT_MODE: "none"
+  LLAMA_ARG_N_GPU_LAYERS: "all"
+  LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT: "1024"
+  LLAMA_ARG_CACHE_RAM: "24576"   # pro Instanz!
+  LLAMA_ARG_CTX_CHECKPOINTS: "64"
+  LLAMA_ARG_KV_UNIFIED: "1"
+  LLAMA_ARG_LAZY_MODE: "auto"
+  LLAMA_ARG_LOAD_MODE: "none"
+  LLAMA_ARG_NO_MMPROJ_OFFLOAD: "1"
+
+  # Modelle
+  LLAMA_ARG_MODEL: /models/Qwen4/Swift-Qwen4-35B-A3B-Uncensored-Heretic-ATX-AI4.6-24GB.gguf
+  LLAMA_ARG_SHARD: /models/Qwen4/qwen4_ple_iq4_nl.gguf
+  LLAMA_ARG_MMPROJ: /models/Qwen4/mmproj-Qwen4-35B-A3B-BF16.gguf
+  LLAMA_ARG_IMAGE_MIN_TOKENS: "1024"
+  LLAMA_ARG_REASONING_EFFORT: "high"
+
+  # Kontext / KV-Cache
+  LLAMA_ARG_CTX_SIZE: "512000"
+  LLAMA_ARG_N_PARALLEL: "1"
+  LLAMA_ARG_FLASH_ATTN: "on"
+  LLAMA_ARG_CACHE_TYPE_K: sjkvarn4
+  LLAMA_ARG_CACHE_TYPE_V: sjkvarn4
+  LLAMA_ARG_CACHE_PROMPT: "1"
+  LLAMA_ARG_CACHE_IDLE_SLOTS: "1"
+  # Speculative Decoding mit DFlash2 anstatt MTP
+  LLAMA_ARG_SPEC_DRAFT_MODEL: /models/Qwen4/Qwen4-35B-A3B-Dflash2-Q5_K_M.gguf
+  LLAMA_ARG_SPEC_TYPE: draft-dflash
+  LLAMA_ARG_SPEC_DRAFT_N_MAX: "7"
+
+  # Chat-Template / Tools / Agent
+  LLAMA_ARG_JINJA: "1"
+  LLAMA_ARG_CHAT_TEMPLATE_FILE: /models/qwen4_chat_template.jinja
+  LLAMA_ARG_TOOLS: all
+  LLAMA_ARG_MCP_SERVERS_CONFIG: /workspace/mcp/mcp.json
+  LLAMA_ARG_AGENT: "1"
+  LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS: "1"
+
+  # Sampling / Threads
+  LLAMA_ARG_THREADS: "16"
+  LLAMA_ARG_TEMPERATURE: "0.8"
+  LLAMA_ARG_TOP_P: "0.95"
+  LLAMA_ARG_TOP_K: "20"
+  LLAMA_ARG_MIN_P: "0.0"
+
+  # llama-stats nutzt den /metrics Endpoint
+  LLAMA_ARG_ENDPOINT_METRICS: "enabled"
+
+x-tools: &tools
+  image: ai-tools
+  user: "${UID:-1000}:${GID:-1000}"
+  tty: true
+  stdin_open: true
+  restart: unless-stopped
+  working_dir: /workspace
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
+services:
+
+  # ---------- GPU 0 ----------
+  llama:
+    <<: *llama
+    build: ./llamAmpere
+    devices:
+      - nvidia.com/gpu=0
+    ports:
+      - "0.0.0.0:8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./workspace:/workspace
+      - ./models:/models
+      - ./cache:/cache
+    environment:
+      <<: *llama-env
+      # Container-Name = <Projekt>-<Service>-1
+      LLAMA_ARG_TOOLS_RUNTIME: docker-container:localai-tools-1
+
+  tools:
+    <<: *tools
+    build: ./ai-tools/
+    volumes:
+      - ./workspace:/workspace
+
+  # ---------- GPU 1 ----------
+  llama2:
+    <<: *llama
+    pull_policy: never
+    depends_on: [llama, tools2]
+    devices:
+      - nvidia.com/gpu=1
+    ports:
+      - "0.0.0.0:8081:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./workspace:/workspace
+      - ./models:/models
+      - ./cache2:/cache
+    environment:
+      <<: *llama-env
+      LLAMA_ARG_TOOLS_RUNTIME: docker-container:localai-tools2-1
+
+  tools2:
+    <<: *tools
+    pull_policy: never
+    depends_on: [tools]
+    volumes:
+      - ./workspace:/workspace
+
+  # ---------- Datenbanken (von beiden genutzt) ----------
+  # im Tools Container sind nur die passenden Clients drin, die Server laufen als eigene Dienste
+  postgres:
+    image: postgres:18-alpine
+    user: "${UID:-1000}:${GID:-1000}"
+    restart: unless-stopped
+    volumes:
+      - ./workspace:/workspace
+    working_dir: /workspace
+    environment:
+      POSTGRES_PASSWORD: "postgres"
+
+  mysql:
+    image: mysql
+    volumes:
+      - ./workspace:/workspace
+    working_dir: /workspace
+    environment:
+      MYSQL_ROOT_PASSWORD: admin

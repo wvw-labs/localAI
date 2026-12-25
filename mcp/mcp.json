@@ -1,0 +1,41 @@
+{
+    "mcpServers": {
+        "ccc": {
+            "command": "/usr/bin/python3",
+            "args": [
+                "/workspace/mcp/ccc.py"
+            ],
+            "timeout_ms": 30000
+        },
+        "skills": {
+            "command": "/usr/bin/python3",
+            "args": [
+                "/workspace/mcp/skills.py",
+                "/workspace/mcp/skills"
+            ],
+            "timeout_ms": 30000
+        },
+        "llms": {
+            "command": "/usr/bin/python3",
+            "args": [
+                "/workspace/mcp/llms.py"
+            ],
+            "timeout_ms": 30000
+        },
+        "virtualbox": {
+            "command": "bash",
+            "args": [
+                "-c",
+                "VBOX_URL=http://host.docker.internal:18083/ VBOX_USER=tux VBOX_PASSWORD=secret /usr/bin/python3 /workspace/mcp/virtualbox.py"
+            ],
+            "timeout_ms": 30000
+        },
+        "lightpanda": {
+            "command": "lightpanda",
+            "args": [
+                "mcp"
+            ],
+            "timeout_ms": 30000
+        }
+    }
+}
