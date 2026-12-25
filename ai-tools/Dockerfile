@@ -55,14 +55,44 @@ RUN apk add --no-cache \
 
 RUN addgroup -g 1000 dev && adduser -u 1000 -G dev -s /bin/bash -D dev
 
-RUN mkdir -p /run/apache2 /var/log/apache2 && \
-    chown -R dev:dev /run/apache2 /var/log/apache2 /var/www/localhost/htdocs && \
-    sed -i 's/Listen 80/Listen 8888/g' /etc/apache2/httpd.conf && \
-    sed -i 's|#ServerName https://example.com|ServerName localhost:8888|g' /etc/apache2/httpd.conf && \
-    sed -i 's|/var/www/localhost/htdocs|/workspace|g' /etc/apache2/httpd.conf
+# === MariaDB-Client fuer MySQL-Server (mysql:latest) ===
+# mariadb-connector-c liefert /usr/lib/mariadb/plugin/caching_sha2_password.so
+RUN apk add --no-cache mariadb-connector-c \
+    && test -f /usr/lib/mariadb/plugin/caching_sha2_password.so
+
+# MySQL erzeugt ein self-signed Zertifikat: TLS bleibt an, nur die Pruefung ist aus
+RUN mkdir -p /etc/my.cnf.d \
+    && printf '[client-mariadb]\ndisable-ssl-verify-server-cert\n' \
+       > /etc/my.cnf.d/zz-mysql-server.cnf
+
+# === Apache: Port 8888, DocumentRoot /workspace, mod_rewrite, PHP 8.6 ===
+RUN sed -i \
+      -e 's|^Listen 80$|Listen 8888|' \
+      -e 's|^DocumentRoot .*|DocumentRoot "/workspace"|' \
+      -e 's|^#\(LoadModule rewrite_module .*\)|\1|' \
+      /etc/apache2/httpd.conf \
+    && printf '%s\n' \
+      'ServerName localhost:8888' \
+      'DirectoryIndex index.php index.html' \
+      '<Directory "/workspace">' \
+      '    Options FollowSymLinks' \
+      '    AllowOverride All' \
+      '    Require all granted' \
+      '</Directory>' \
+      > /etc/apache2/conf.d/zz-workspace.conf \
+    && ln -sf /usr/bin/php86 /usr/bin/php \
+    && mkdir -p /run/apache2 /var/log/apache2 /workspace \
+    && chown -R dev:dev /run/apache2 /var/log/apache2 /workspace
+
+# Build bricht ab, falls Konfiguration, mod_rewrite oder PHP fehlen
+RUN httpd -t \
+    && httpd -M | grep -q rewrite_module \
+    && httpd -M | grep -q php \
+    && php -v | grep -q 'PHP 8\.6'
+
+EXPOSE 8888
 
 WORKDIR /workspace
-RUN chown dev:dev /workspace
 
 USER dev
 
