@@ -962,7 +962,7 @@ Die `compose.yaml` bindet die Ports bewusst an alle Schnittstellen:
 
 Zusätzlich steht `LLAMA_ARG_TOOLS: all` mit `LLAMA_ARG_ALLOW_UNAUTHENTICATED_TOOLS: "1"`: Der Server ist komplett offen — ohne Token, ohne Passwort.
 Das ist so gewollt: So können andere Rechner im internen LAN direkt auf das Web-UI des `llama-server` zugreifen, ohne Tunnel oder Gegenconfig.
-Heißt umgekehrt: Jeder im LAN kann das Modell nutzen und über `/tools` Kommandos im `tools`-Container ausführen.
+Heisst umgekehrt: Jeder im LAN kann das Modell nutzen und über `/tools` Kommandos im `tools`-Container ausführen.
 
 Wer das nicht will, beschränkt den Bind auf den Loopback:
 
@@ -988,7 +988,7 @@ Jeder MCP-Server läuft als eigener Prozess, der über `stdio` (Standard Input/O
 Der `llama-server` startet diese Prozesse selbst und leitet die Werkzeug-Aufrufe des Modells hinüber.
 
 Konfiguriert werden sie in der Datei `mcp/mcp.json`, die über `LLAMA_ARG_MCP_SERVERS_CONFIG` eingebunden wird.
-Der Projektordner `mcp/` hängt in den llama-Containern schreibgeschützt unter `/mcp` (`./mcp:/mcp:ro`) — bewusst außerhalb von `/workspace`, damit das Modell die eigene Konfiguration und die Server-Skripte nicht verändern kann.
+Der Projektordner `mcp/` hängt in den llama-Containern schreibgeschützt unter `/mcp` (`./mcp:/mcp:ro`) — bewusst ausserhalb von `/workspace`, damit das Modell die eigene Konfiguration und die Server-Skripte nicht verändern kann.
 Jeder Eintrag beschreibt einen Server mit Startbefehl und Zeitlimit:
 
 ```json
@@ -1048,7 +1048,7 @@ Das Projekt liefert drei Skripte mit, die alle im Projektverzeichnis (wo die `co
 - unten links: `nvtop` (GPU-Auslastung)
 - unten rechts: `llama-stats http://llama:8080` und `llama-stats http://llama2:8080` (Server-Metriken)
 
-Innerhalb des Docker-Netzes heißt die zweite Instanz `llama2` und lauscht intern auf 8080; der Host-Port 8081 ist nur für den Zugriff von außen gemappt.
+Innerhalb des Docker-Netzes heisst die zweite Instanz `llama2` und lauscht intern auf 8080; der Host-Port 8081 ist nur für den Zugriff von aussen gemappt.
 
 `tmux` ist nicht auf KDE neon vorinstalliert und muss erst nachinstalliert werden:
 

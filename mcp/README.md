@@ -32,7 +32,7 @@ Der Server läuft **nicht im llama-Container selbst**, sondern der llama-Contain
 
 ### Einmalig vor dem ersten Start: Image pullen
 
-Das Playwright-Image ist groß. Beim allerersten Aufruf würde es live gepullt und der MCP-Server-Start kann in einen Timeout laufen. Deshalb **einmalig manuell** auf dem Host:
+Das Playwright-Image ist gross. Beim allerersten Aufruf würde es live gepullt und der MCP-Server-Start kann in einen Timeout laufen. Deshalb **einmalig manuell** auf dem Host:
 
 ```bash
 docker pull mcr.microsoft.com/playwright/mcp
