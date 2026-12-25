@@ -36,6 +36,24 @@
                 "mcp"
             ],
             "timeout_ms": 30000
+        },
+        "playwright": {
+            "command": "docker",
+            "args": [
+                "run",
+                "-i",
+                "--rm",
+                "--init",
+                "--network",
+                "localai_default",
+                "-v",
+                "/home/username/localAI/workspace:/workspace",
+                "-e",
+                "PLAYWRIGHT_MCP_OUTPUT_DIR=/workspace",
+                "-e",
+                "PLAYWRIGHT_MCP_SNAPSHOT_MODE=none",
+                "mcr.microsoft.com/playwright/mcp"
+            ]
         }
     }
 }
