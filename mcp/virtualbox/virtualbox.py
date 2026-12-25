@@ -9,46 +9,21 @@ Configuration via environment variables:
 """
 import os
 import sys
+sys.dont_write_bytecode = True
+
 import time
 import random
 import string
 import threading
 from contextlib import contextmanager
+from mcp.server.mcpserver import MCPServer
 
-sys.dont_write_bytecode = True
-
-# Third-party imports - use try/except to allow import without zeep/requests
-try:
-    import requests
-    from zeep import Client, Settings
-    from zeep.transports import Transport
-    from zeep.plugins import HistoryPlugin
-    from zeep.wsse.username import UsernameToken
-    _zeep_available = True
-except ImportError:
-    requests = None
-    Client = Settings = Transport = HistoryPlugin = UsernameToken = None
-    _zeep_available = False  # Will fail at runtime if SOAP client is used
-
-# ---------------------------------------------------------------------------
-# Import MCP server framework
-# ---------------------------------------------------------------------------
-try:
-    from mcp.server.mcpserver import MCPServer
-except ImportError:
-    # Allow importing without MCP for syntax checks
-    class MCPServer:
-        def __init__(self, name):
-            self.name = name
-            self._tools = {}
-        def tool(self, **kwargs):
-            def decorator(fn):
-                self._tools[kwargs.get("name", fn.__name__)] = fn
-                return fn
-            return decorator
-        def run(self, **kwargs):
-            pass
-
+import requests
+from zeep import Client, Settings
+from zeep.transports import Transport
+from zeep.plugins import HistoryPlugin
+from zeep.wsse.username import UsernameToken
+_zeep_available = True
 
 # ---------------------------------------------------------------------------
 # Vendor prefix database for MAC address generation
@@ -87,13 +62,7 @@ VBOX_PASSWORD = os.environ.get("VBOX_PASSWORD", "")
 
 def _soap_client():
     """Return a zeep SOAP client bound to the VBox SOAP service."""
-    if not _zeep_available:
-        raise ImportError(
-            "zeep and requests packages are required for SOAP client. "
-            "Install with: pip install requests zeep"
-        )
 
-    # Directly use local WSDL path
     wsdl_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "virtualbox.wsdl")
     wsdl = f"file://{wsdl_path}"
 
@@ -110,13 +79,11 @@ def _soap_client():
     client = Client(wsdl, transport=transport, settings=settings)
     return client
 
-
 # ---------------------------------------------------------------------------
 # Error class
 # ---------------------------------------------------------------------------
 class VBoxError(Exception):
     """Raised on SOAP faults or errors."""
-
 
 # ---------------------------------------------------------------------------
 # SOAP helpers
@@ -221,45 +188,74 @@ def _generate_mac_address(client, vendor_prefix=None):
         raise VBoxError(f"Unknown vendor prefix '{vendor_prefix}'. "
                         f"Available: {', '.join(VENDOR_PREFIXES.keys())}")
     else:
-        # Default: Oracle prefix (VirtualBox default)
         prefix = VENDOR_PREFIXES["oracle"]
 
-    # Generate random last 3 bytes (6 hex chars)
     random_bytes = ''.join(random.choice('0123456789ABCDEF') for _ in range(6))
-    return f"{prefix}:{random_bytes}"
+
+    first_byte = int(prefix[0:2], 16) & 0xFE          # clear I/G bit
+    prefix = format(first_byte, "02X") + prefix[2:]     # rebuild prefix
+
+    return f"{prefix[0:2]}:{prefix[2:4]}:{prefix[4:6]}:{random_bytes[0:2]}:{random_bytes[2:4]}:{random_bytes[4:6]}"
 
 
 # ---------------------------------------------------------------------------
 # Host network helpers
 # ---------------------------------------------------------------------------
-def _list_physical_nics(client):
+def _list_physical_nics(client, session_token):
     """Enumerate all host network interfaces and return physical (non-virtual) ones.
 
+    Uses IHostNetworkInterface (NOT INetworkInterface which doesn't exist in SOAP API).
+
     Returns:
-        list of dicts with keys: name, short_name, ip_address, mac_address,
+        list of dicts with keys: name, short_name, mac_address,
                                    medium_type, status, interface_type, wireless
     """
-    host = _get(client, "IVirtualBox", "Host", _this=client)
+    # Use session_token, NOT client, as _this for IVirtualBox methods
+    host = _get(client, "IVirtualBox", "Host", _this=session_token)
     if host is None:
         return []
 
     try:
-        iface_names = _call(client, "IHost_getNetworkInterfaces", _this=host)
+        iface_uuids = _call(client, "IHost_getNetworkInterfaces", _this=host)
     except VBoxError:
         return []
 
-    if not iface_names:
+    if not iface_uuids:
         return []
 
     physical_nics = []
-    for name in iface_names:
+    for iface_uuid in iface_uuids:
+        # Get the interface name using IHostNetworkInterface (NOT INetworkInterface!)
+        try:
+            iface_name = _get(client, "IHostNetworkInterface", "Name", _this=iface_uuid)
+        except VBoxError:
+            continue
+
         # Check if it looks like a virtual interface
-        is_virtual = any(pat in str(name) for pat in VIRTUAL_IF_PATTERNS)
+        is_virtual = any(pat in str(iface_name) for pat in VIRTUAL_IF_PATTERNS)
         if is_virtual:
             continue
 
+        # Get additional properties
+        try:
+            short_name = _get(client, "IHostNetworkInterface", "ShortName", _this=iface_uuid) or ""
+            mac_address = _get(client, "IHostNetworkInterface", "HardwareAddress", _this=iface_uuid) or ""
+            medium_type = _get(client, "IHostNetworkInterface", "MediumType", _this=iface_uuid) or ""
+            status = _get(client, "IHostNetworkInterface", "Status", _this=iface_uuid) or ""
+            interface_type = _get(client, "IHostNetworkInterface", "InterfaceType", _this=iface_uuid) or ""
+            wireless = _get(client, "IHostNetworkInterface", "Wireless", _this=iface_uuid) or False
+        except VBoxError:
+            short_name = mac_address = medium_type = status = interface_type = ""
+            wireless = False
+
         physical_nics.append({
-            "name": name,
+            "name": iface_name,
+            "short_name": short_name,
+            "mac_address": mac_address,
+            "medium_type": medium_type,
+            "status": status,
+            "interface_type": interface_type,
+            "wireless": wireless,
             "is_virtual": False,
         })
 
@@ -512,8 +508,19 @@ def get_vm_info(vm: str):
         snap_count = _integer(client, "IMachine", "SnapshotCount", _this=m)
         settings = _get(client, "IMachine", "SettingsFilePath", _this=m) or ""
         session_state = _get(client, "IMachine", "SessionState", _this=m) or ""
-        usb_enabled = _get(client, "IMachine", "USBEnabled", _this=m)
-        usb_version = _get(client, "IMachine", "USBControllerType", _this=m)
+
+        # Derive USB info from IMachine_getUSBControllers + IUSBController_getType
+        usb_controllers = _call_many(client, "IMachine_getUSBControllers", _this=m)
+        usb_enabled = len(usb_controllers) > 0 if usb_controllers else False
+        usb_version = None
+        if usb_controllers:
+            # Get the type from the first controller
+            first_ctrl = usb_controllers[0]
+            try:
+                usb_version = _get(client, "IUSBController", "Type", _this=first_ctrl)
+            except VBoxError:
+                usb_version = None
+
         return {
             "name": name, "uuid": mid, "state": state, "os_type": os_id,
             "cpus": cpus, "memory_mb": ram, "vram_mb": vram,
@@ -594,7 +601,8 @@ def restore_snapshot(vm: str, snapshot: str):
         if target is None:
             raise VBoxError(f"Snapshot '{snapshot}' not found on VM '{vm}'")
 
-        _call(client, "ISnapshot_restore", _this=target)
+        # Use IMachine_restoreSnapshot (takes snapshot ref)
+        _call(client, "IMachine_restoreSnapshot", _this=m, snapshot=target)
         return f"VM '{vm}' restored to snapshot '{snapshot}'."
     finally:
         _logoff(client, session_token)
@@ -610,21 +618,26 @@ def delete_snapshot(vm: str, snapshot: str):
     try:
         m, vm_name = _find_machine(client, vm, session_token)
 
-        def _find_and_delete(sn, snap_name):
+        def _find_snap(sn, snap_name):
             if _get(client, "ISnapshot", "Name", _this=sn) == snap_name:
-                _call(client, "ISnapshot_delete", _this=sn)
-                return True
+                return sn
             for c in _call_many(client, "ISnapshot_getChildren", _this=sn):
-                if _find_and_delete(c, snap_name):
-                    return True
-            return False
+                found = _find_snap(c, snap_name)
+                if found:
+                    return found
+            return None
 
         root = _get(client, "IMachine", "CurrentSnapshot", _this=m)
         if root is None:
             raise VBoxError(f"No snapshots on VM '{vm}'")
-        if _find_and_delete(root, snapshot):
-            return f"Snapshot '{snapshot}' deleted from VM '{vm}'."
-        raise VBoxError(f"Snapshot '{snapshot}' not found")
+        target = _find_snap(root, snapshot)
+        if target is None:
+            raise VBoxError(f"Snapshot '{snapshot}' not found")
+
+        # Use IMachine_deleteSnapshot (takes snapshot ID)
+        snap_id = _get(client, "ISnapshot", "Id", _this=target)
+        _call(client, "IMachine_deleteSnapshot", _this=m, id=snap_id)
+        return f"Snapshot '{snapshot}' deleted from VM '{vm}'."
     finally:
         _logoff(client, session_token)
 
@@ -660,7 +673,7 @@ def start_vm(vm: str, mode: str = "headless", wait_seconds: int = 60):
 
 @mcp.tool(
     name="stop_vm",
-    description="Stop a running VM. method='acpi' (graceful), 'poweroff' (hard), or 'savestate'."
+    description="Stop a running VM. method='acpi' (graceful), 'poweroff' (hard), or 'savestate' (suspend)."
 )
 def stop_vm(vm: str, method: str = "acpi", wait_seconds: int = 60):
     client = _soap_client()
@@ -698,7 +711,7 @@ def stop_vm(vm: str, method: str = "acpi", wait_seconds: int = 60):
         progress = None
 
         if method == "acpi":
-            # For ACPI, we need a session to get the console
+            # For ACPI, get console via ISession_getConsole
             sess_obj = _get_session(client, session_token)
             console = _get(client, "ISession", "Console", _this=sess_obj)
             if console:
@@ -811,14 +824,16 @@ def clone_vm(
 
         groups_list = [group] if group else []
 
-        # If a machine with the target name already exists, delete it first
+        # Check if target machine already exists - ERROR if so
         try:
             existing_m, existing_name = _find_machine(client, new_name, session_token)
-            print(f"Found existing machine '{existing_name}', deleting...")
-            _call(client, "IMachine_unregister", _this=existing_m, removeSettings=True)
-            time.sleep(1)
-        except VBoxError:
-            pass  # Machine doesn't exist, that's fine
+            raise VBoxError(f"target machine '{new_name}' already exists (UUID: {existing_m})")
+        except VBoxError as e:
+            if "already exists" not in str(e):
+                # Machine doesn't exist - that's fine, continue
+                pass
+            else:
+                raise
 
         # Create a new machine object (not yet registered)
         target_machine = _call(
@@ -857,38 +872,44 @@ def clone_vm(
 
 @mcp.tool(
     name="delete_vm",
-    description="Unregister a VM; optionally delete its settings, snapshots and hard disk files."
+    description="Unregister & delete a VM; optionally keep its settings, snapshots and hard disk files."
 )
-def delete_vm(vm: str, delete_files: bool = False, wait_seconds: int = 600):
+def delete_vm(vm: str, delete_files: bool = True, wait_seconds: int = 600):
     client = _soap_client()
     session_token = _login(client)
     try:
         m, name = _find_machine(client, vm, session_token)
 
         # Unlock if locked
+        session_obj = _call(client, "IWebsessionManager_getSessionObject",
+                            refIVirtualBox=session_token)
         try:
-            session_obj = _call(client, "IWebsessionManager_getSessionObject",
-                                refIVirtualBox=session_token)
-            try:
-                _call(client, "IMachine_lockMachine", _this=m, session=session_obj, lockType="Shared")
-                _call(client, "ISession_unlockMachine", _this=session_obj)
-            except Exception:
-                pass
+            _call(client, "ISession_unlockMachine", _this=session_obj)
         except Exception:
             pass
+        time.sleep(1)
 
-        cleanup = "DetachAllReturnNone" if delete_files else "UnregisterOnly"
-        try:
-            _call(client, "IMachine_unregister", _this=m, cleanupMode=cleanup)
-        except VBoxError as e:
-            for mode in ["UnregisterKeepHDDs", "UnregisterOnly"]:
-                try:
-                    _call(client, "IMachine_unregister", _this=m, cleanupMode=mode)
-                    break
-                except VBoxError:
-                    continue
-            else:
-                raise VBoxError(f"Failed to unregister {name}: {e}")
+        if delete_files:
+            # Step 1: Unregister with DetachAllReturnHardDisksOnly to get media refs
+            media_list = _call(client, "IMachine_unregister",
+                             _this=m, cleanupMode="DetachAllReturnHardDisksOnly")
+            
+            # Step 2: Delete the config and media files
+            if media_list:
+                # Convert to list if not already
+                if not isinstance(media_list, list):
+                    media_list = [media_list]
+                
+                progress = _call(client, "IMachine_deleteConfig",
+                               _this=m, media=media_list)
+                
+                # Step 3: Wait for deletion to complete
+                if progress:
+                    _call(client, "IProgress_waitForCompletion",
+                          _this=progress, timeout=-1)
+        else:
+            # Just unregister without deleting files
+            _call(client, "IMachine_unregister", _this=m, cleanupMode="UnregisterOnly")
 
         return f"{name} unregistered; files {'deleted.' if delete_files else 'kept.'}"
     finally:
@@ -950,43 +971,6 @@ def vm_set_vram(vm: str, vram_mb: int):
     finally:
         _logoff(client, session_token)
 
-
-@mcp.tool(
-    name="vm_set_memory_balloon",
-    description="Set the memory balloon size for a VM (for memory overcommit). VM must be powered off."
-)
-def vm_set_memory_balloon(vm: str, balloon_size_mb: int):
-    client = _soap_client()
-    session_token = _login(client)
-    try:
-        m, name = _find_machine(client, vm, session_token)
-        with _locked_session(client, m, session_token, "Write") as machine:
-            _call(client, "IMachine_setMemoryBalloonSize", _this=machine,
-                  memoryBalloonSize=balloon_size_mb)
-            _call(client, "IMachine_saveSettings", _this=machine)
-        return f"{name}: memory balloon set to {balloon_size_mb} MB."
-    finally:
-        _logoff(client, session_token)
-
-
-@mcp.tool(
-    name="vm_set_cpu_execution_cap",
-    description="Set the CPU execution cap for a VM (0 = unlimited). VM must be powered off."
-)
-def vm_set_cpu_execution_cap(vm: str, exec_cap: int):
-    client = _soap_client()
-    session_token = _login(client)
-    try:
-        m, name = _find_machine(client, vm, session_token)
-        with _locked_session(client, m, session_token, "Write") as machine:
-            _call(client, "IMachine_setCPUExecutionCap", _this=machine,
-                  executionCap=exec_cap)
-            _call(client, "IMachine_saveSettings", _this=machine)
-        return f"{name}: CPU execution cap set to {exec_cap}%."
-    finally:
-        _logoff(client, session_token)
-
-
 @mcp.tool(
     name="vm_set_display",
     description="Set the graphics display settings for a VM. VM must be powered off."
@@ -1020,7 +1004,8 @@ def vm_set_usb(vm: str, enabled: bool = True, version: str = "3.0"):
         usb_map = {"1.0": "OHCI", "1.1": "OHCI", "2.0": "EHCI", "3.0": "XHCI", "3.1": "XHCI"}
         with _locked_session(client, m, session_token, "Write") as machine:
             controllers = _call_many(client, "IMachine_getUSBControllers", _this=machine)
-            controller_types = [_get(client, "IUSBController", "ControllerType", _this=c)
+            # Fix: use IUSBController_getType instead of IUSBController_getControllerType (which doesn't exist)
+            controller_types = [_get(client, "IUSBController", "Type", _this=c)
                                 for c in controllers]
 
             if enabled:
@@ -1114,10 +1099,8 @@ def vm_set_audio(vm: str, enabled: bool = True, driver: str = ""):
     try:
         m, name = _find_machine(client, vm, session_token)
         with _locked_session(client, m, session_token, "Write") as machine:
-            audio_settings = _get(client, "IMachine", "AudioSettings", _this=machine)
-            if audio_settings:
-                _call(client, "IAudioSettings_setEnabled", _this=audio_settings,
-                      enabled=enabled)
+            # Fix: use IMachine_setAudioEnabled directly on the machine (IAudioSettings_setEnabled doesn't exist)
+            _call(client, "IMachine_setAudioEnabled", _this=machine, enabled=enabled)
             _call(client, "IMachine_saveSettings", _this=machine)
         return f"{name}: audio {'enabled' if enabled else 'disabled'}."
     finally:
@@ -1128,8 +1111,9 @@ def vm_set_audio(vm: str, enabled: bool = True, driver: str = ""):
     name="vm_set_serial_port",
     description="Configure a serial port for a VM. VM must be powered off."
 )
-def vm_set_serial_port(vm: str, port: int = 0, enabled: bool = False,
-                       mode: str = "host_device", host_path: str = ""):
+def vm_set_serial_port(vm: str, port: int = 0, enabled: bool = True,
+                       mode: str = "host_pipe", host_path: str = "", server: bool = True):
+    import traceback
     client = _soap_client()
     session_token = _login(client)
     try:
@@ -1146,15 +1130,17 @@ def vm_set_serial_port(vm: str, port: int = 0, enabled: bool = False,
                     "host_device": "HostDevice", "host_pipe": "HostPipe",
                     "connect": "TCP", "disabled": "Disconnected",
                 }
-                vbox_mode = mode_map.get(mode, "HostDevice")
-                _call(client, "ISerialPort_setHostMode", _this=serial, hostMode=vbox_mode)
+                vbox_mode = mode_map.get(mode, "HostPipe")
 
-                if vbox_mode == "TCP":
-                    _call(client, "ISerialPort_setServer", _this=serial, server=True)
                 if host_path:
                     _call(client, "ISerialPort_setPath", _this=serial, path=host_path)
+                _call(client, "ISerialPort_setServer", _this=serial, server=server)
+                _call(client, "ISerialPort_setHostMode", _this=serial, hostMode=vbox_mode)
             _call(client, "IMachine_saveSettings", _this=machine)
-        return f"{name}: serial port {port} set to {'enabled' if enabled else 'disabled'} (mode={mode}, path={host_path})."
+        return f"{name}: serial port {port} set to {'enabled' if enabled else 'disabled'} (mode={mode}, server={server}, path={host_path})."
+    except Exception as e:
+        traceback.print_exc()
+        raise
     finally:
         _logoff(client, session_token)
 
@@ -1256,32 +1242,6 @@ def vm_set_apic_mode(vm: str, mode: str):
 
 
 @mcp.tool(
-    name="vm_set_boot_menu",
-    description="Set the firmware boot menu mode for a VM. VM must be powered off.\n\n"
-                "Note: This controls whether the boot menu is displayed (MenuOnly, "
-                "MessageAndMenu) or hidden (Disabled). It does NOT set boot device order."
-)
-def vm_set_boot_menu(vm: str, mode: str):
-    client = _soap_client()
-    session_token = _login(client)
-    try:
-        m, name = _find_machine(client, vm, session_token)
-        menu_map = {
-            "Disabled": "Disabled", "MenuOnly": "MenuOnly",
-            "MessageAndMenu": "MessageAndMenu"
-        }
-        with _locked_session(client, m, session_token, "Write") as machine:
-            fw = _get(client, "IMachine", "FirmwareSettings", _this=machine)
-            if fw:
-                _call(client, "IFirmwareSettings_setBootMenuMode", _this=fw,
-                      bootMenuMode=menu_map.get(mode, "Disabled"))
-            _call(client, "IMachine_saveSettings", _this=machine)
-        return f"{name}: boot menu mode set to {mode}."
-    finally:
-        _logoff(client, session_token)
-
-
-@mcp.tool(
     name="vm_set_paravirt_provider",
     description="Set the paravirtualization provider for a VM. VM must be powered off."
 )
@@ -1333,7 +1293,9 @@ def vm_set_vrde_port(vm: str, port: int = 0):
         with _locked_session(client, m, session_token, "Write") as machine:
             vrde_server = _get(client, "IMachine", "VRDEServer", _this=machine)
             if vrde_server:
-                _call(client, "IVRDEServer_setPort", _this=vrde_server, port=port)
+                # Fix: use IVRDEServer_setVRDEProperty with key "TCP/Ports" (IVRDEServer_setPort doesn't exist)
+                _call(client, "IVRDEServer_setVRDEProperty", _this=vrde_server,
+                      key="TCP/Ports", value=str(port) if port else "")
             _call(client, "IMachine_saveSettings", _this=machine)
         return f"{name}: VRDE port set to {port}."
     finally:
@@ -1424,56 +1386,6 @@ def vm_set_groups(vm: str, groups: list):
         _logoff(client, session_token)
 
 
-@mcp.tool(
-    name="vm_set_io_cache",
-    description="Set the I/O cache settings for a VM. VM must be powered off."
-)
-def vm_set_io_cache(vm: str, enabled: bool, size_mb: int = 0):
-    client = _soap_client()
-    session_token = _login(client)
-    try:
-        m, name = _find_machine(client, vm, session_token)
-        with _locked_session(client, m, session_token, "Write") as machine:
-            _call(client, "IMachine_setIOCacheEnabled", _this=machine, enabled=enabled)
-            _call(client, "IMachine_setIOCacheSize", _this=machine, size=size_mb)
-            _call(client, "IMachine_saveSettings", _this=machine)
-        return f"{name}: I/O cache {'enabled' if enabled else 'disabled'}, size {size_mb} MB."
-    finally:
-        _logoff(client, session_token)
-
-
-@mcp.tool(
-    name="vm_hotplug_cpu",
-    description="Hot-plug a CPU into a running VM."
-)
-def vm_hotplug_cpu(vm: str, cpu_id: int):
-    client = _soap_client()
-    session_token = _login(client)
-    try:
-        m, name = _find_machine(client, vm, session_token)
-        with _locked_session(client, m, session_token, "Shared") as machine:
-            _call(client, "IMachine_hotPlugCPU", _this=machine, cpuId=cpu_id)
-        return f"{name}: CPU {cpu_id} hot-plugged."
-    finally:
-        _logoff(client, session_token)
-
-
-@mcp.tool(
-    name="vm_hotunplug_cpu",
-    description="Hot-unplug a CPU from a running VM."
-)
-def vm_hotunplug_cpu(vm: str, cpu_id: int):
-    client = _soap_client()
-    session_token = _login(client)
-    try:
-        m, name = _find_machine(client, vm, session_token)
-        with _locked_session(client, m, session_token, "Shared") as machine:
-            _call(client, "IMachine_hotUnplugCPU", _this=machine, cpuId=cpu_id)
-        return f"{name}: CPU {cpu_id} hot-unplugged."
-    finally:
-        _logoff(client, session_token)
-
-
 # ======================================================================
 # NETWORK CONFIGURATION
 # ======================================================================
@@ -1488,7 +1400,7 @@ def vm_list_network_adapters(vm: str):
     try:
         m, name = _find_machine(client, vm, session_token)
         result = []
-        for i in range(9):
+        for i in range(36):
             try:
                 nic = _call(client, "IMachine_getNetworkAdapter", _this=m, slot=i)
                 if nic is None:
@@ -1497,45 +1409,25 @@ def vm_list_network_adapters(vm: str):
                 att_type = _get(client, "INetworkAdapter", "AttachmentType", _this=nic)
                 mac = _get(client, "INetworkAdapter", "MACAddress", _this=nic) or ""
                 cable = _get(client, "INetworkAdapter", "CableConnected", _this=nic)
+                network_name = ""
+                try:
+                    if att_type == "Internal":
+                        network_name = _call(client, "INetworkAdapter_getInternalNetwork", _this=nic) or ""
+                    elif att_type == "HostOnly":
+                        network_name = _call(client, "INetworkAdapter_getHostOnlyInterface", _this=nic) or ""
+                    elif att_type == "NATNetwork":
+                        network_name = _call(client, "INetworkAdapter_getNATNetwork", _this=nic) or ""
+                    elif att_type == "Bridged":
+                        network_name = _call(client, "INetworkAdapter_getBridgedInterface", _this=nic) or ""
+                except VBoxError:
+                    network_name = ""
                 result.append({
                     "slot": i, "enabled": enabled, "attachment": att_type,
-                    "mac": mac, "cable": cable
+                    "mac": mac, "cable": cable, "network_name": network_name
                 })
             except VBoxError:
                 break
         return result
-    finally:
-        _logoff(client, session_token)
-
-
-@mcp.tool(
-    name="network_set_attachment_type",
-    description="Set the network attachment type for a VM's network adapter. "
-                "Sets adapter type to Virtio by default. VM must be powered off."
-)
-def network_set_attachment_type(vm: str, slot: int, attachment_type: str,
-                                adapter_type: str = "Virtio"):
-    client = _soap_client()
-    session_token = _login(client)
-    try:
-        m, name = _find_machine(client, vm, session_token)
-        valid_types = ["none", "nat", "bridged", "internal", "hostonly",
-                       "natnetwork", "hostonlynetwork"]
-        if attachment_type not in valid_types:
-            raise VBoxError(f"Invalid attachment type. Use: {', '.join(valid_types)}")
-        att_map = {
-            "none": "Null", "nat": "NAT", "bridged": "Bridged",
-            "internal": "Internal", "hostonly": "HostOnly",
-            "natnetwork": "NATNetwork", "hostonlynetwork": "HostOnlyNetwork"
-        }
-        with _locked_session(client, m, session_token, "Write") as machine:
-            nic = _call(client, "IMachine_getNetworkAdapter", _this=machine, slot=slot)
-            _call(client, "INetworkAdapter_setAttachmentType", _this=nic,
-                  attachmentType=att_map.get(attachment_type, "NAT"))
-            _call(client, "INetworkAdapter_setAdapterType", _this=nic,
-                  adapterType=adapter_type)
-            _call(client, "IMachine_saveSettings", _this=machine)
-        return f"{name}: NIC {slot} attachment set to {attachment_type}, type={adapter_type}."
     finally:
         _logoff(client, session_token)
 
@@ -1550,7 +1442,7 @@ def list_bridge_interfaces():
     client = _soap_client()
     session_token = _login(client)
     try:
-        nics = _list_physical_nics(client)
+        nics = _list_physical_nics(client, session_token)
         return {"physical_interfaces": nics}
     finally:
         _logoff(client, session_token)
@@ -1558,10 +1450,8 @@ def list_bridge_interfaces():
 
 @mcp.tool(
     name="network_set_bridged",
-    description="Set a network adapter to Bridged mode. Sets adapter type to Virtio "
-                "by default. VM must be powered off.\n\n"
-                "Before setting, validates the bridge_interface against available "
-                "physical NICs. Use list_bridge_interfaces() to see available options."
+    description="Set a network adapter to Bridged mode. VM must be powered off.\n\n"
+                "Use list_bridge_interfaces() to see available options."
 )
 def network_set_bridged(vm: str, slot: int, bridge_interface: str,
                         adapter_type: str = "Virtio"):
@@ -1571,7 +1461,7 @@ def network_set_bridged(vm: str, slot: int, bridge_interface: str,
         m, name = _find_machine(client, vm, session_token)
 
         # Validate the bridge interface
-        physical_nics = _list_physical_nics(client)
+        physical_nics = _list_physical_nics(client, session_token)
         nic_names = [nic["name"] for nic in physical_nics]
 
         if bridge_interface not in nic_names:
@@ -1582,12 +1472,14 @@ def network_set_bridged(vm: str, slot: int, bridge_interface: str,
 
         with _locked_session(client, m, session_token, "Write") as machine:
             nic = _call(client, "IMachine_getNetworkAdapter", _this=machine, slot=slot)
-            _call(client, "INetworkAdapter_setAttachmentType", _this=nic,
-                  attachmentType="Bridged")
-            _call(client, "INetworkAdapter_setBridgedInterface", _this=nic,
-                  bridgedInterface=bridge_interface)
-            _call(client, "INetworkAdapter_setAdapterType", _this=nic,
-                  adapterType=adapter_type)
+            if nic is None:
+                nic = _call(client, "IMachine_createNetworkAdapter", _this=machine,
+                           slot=slot, controller="PCI", function=0)
+            _call(client, "INetworkAdapter_setEnabled", _this=nic, enabled=True)
+            _call(client, "INetworkAdapter_setCableConnected", _this=nic, cableConnected=True)
+            _call(client, "INetworkAdapter_setAttachmentType", _this=nic, attachmentType="Bridged")
+            _call(client, "INetworkAdapter_setBridgedInterface", _this=nic, bridgedInterface=bridge_interface)
+            _call(client, "INetworkAdapter_setAdapterType", _this=nic, adapterType=adapter_type)
             _call(client, "IMachine_saveSettings", _this=machine)
         return f"{name}: NIC {slot} set to Bridged on {bridge_interface}, type={adapter_type}."
     finally:
@@ -1596,8 +1488,7 @@ def network_set_bridged(vm: str, slot: int, bridge_interface: str,
 
 @mcp.tool(
     name="network_set_hostonly",
-    description="Set a network adapter to Host-Only mode. Sets adapter type to Virtio "
-                "by default. VM must be powered off."
+    description="Set a network adapter to Host-Only mode. VM must be powered off."
 )
 def network_set_hostonly(vm: str, slot: int, hostonly_network: str,
                          adapter_type: str = "Virtio"):
@@ -1607,12 +1498,14 @@ def network_set_hostonly(vm: str, slot: int, hostonly_network: str,
         m, name = _find_machine(client, vm, session_token)
         with _locked_session(client, m, session_token, "Write") as machine:
             nic = _call(client, "IMachine_getNetworkAdapter", _this=machine, slot=slot)
-            _call(client, "INetworkAdapter_setAttachmentType", _this=nic,
-                  attachmentType="HostOnly")
-            _call(client, "INetworkAdapter_setHostOnlyInterface", _this=nic,
-                  hostOnlyInterface=hostonly_network)
-            _call(client, "INetworkAdapter_setAdapterType", _this=nic,
-                  adapterType=adapter_type)
+            if nic is None:
+                nic = _call(client, "IMachine_createNetworkAdapter", _this=machine,
+                           slot=slot, controller="PCI", function=0)
+            _call(client, "INetworkAdapter_setEnabled", _this=nic, enabled=True)
+            _call(client, "INetworkAdapter_setCableConnected", _this=nic, cableConnected=True)
+            _call(client, "INetworkAdapter_setAttachmentType", _this=nic, attachmentType="HostOnly")
+            _call(client, "INetworkAdapter_setHostOnlyInterface", _this=nic, hostOnlyInterface=hostonly_network)
+            _call(client, "INetworkAdapter_setAdapterType", _this=nic, adapterType=adapter_type)
             _call(client, "IMachine_saveSettings", _this=machine)
         return f"{name}: NIC {slot} set to Host-Only ({hostonly_network}), type={adapter_type}."
     finally:
@@ -1621,8 +1514,7 @@ def network_set_hostonly(vm: str, slot: int, hostonly_network: str,
 
 @mcp.tool(
     name="network_set_internal",
-    description="Set a network adapter to Internal mode. Sets adapter type to Virtio "
-                "by default. VM must be powered off."
+    description="Set a network adapter to Internal mode. VM must be powered off."
 )
 def network_set_internal(vm: str, slot: int, internal_network: str,
                          adapter_type: str = "Virtio"):
@@ -1632,12 +1524,14 @@ def network_set_internal(vm: str, slot: int, internal_network: str,
         m, name = _find_machine(client, vm, session_token)
         with _locked_session(client, m, session_token, "Write") as machine:
             nic = _call(client, "IMachine_getNetworkAdapter", _this=machine, slot=slot)
-            _call(client, "INetworkAdapter_setAttachmentType", _this=nic,
-                  attachmentType="Internal")
-            _call(client, "INetworkAdapter_setInternalNetwork", _this=nic,
-                  internalNetwork=internal_network)
-            _call(client, "INetworkAdapter_setAdapterType", _this=nic,
-                  adapterType=adapter_type)
+            if nic is None:
+                nic = _call(client, "IMachine_createNetworkAdapter", _this=machine,
+                           slot=slot, controller="PCI", function=0)
+            _call(client, "INetworkAdapter_setEnabled", _this=nic, enabled=True)
+            _call(client, "INetworkAdapter_setCableConnected", _this=nic, cableConnected=True)
+            _call(client, "INetworkAdapter_setAttachmentType", _this=nic, attachmentType="Internal")
+            _call(client, "INetworkAdapter_setInternalNetwork", _this=nic, internalNetwork=internal_network)
+            _call(client, "INetworkAdapter_setAdapterType", _this=nic, adapterType=adapter_type)
             _call(client, "IMachine_saveSettings", _this=machine)
         return f"{name}: NIC {slot} set to Internal ({internal_network}), type={adapter_type}."
     finally:
@@ -1646,8 +1540,7 @@ def network_set_internal(vm: str, slot: int, internal_network: str,
 
 @mcp.tool(
     name="network_set_nat_network",
-    description="Set a network adapter to NAT Network mode. Sets adapter type to Virtio "
-                "by default. VM must be powered off."
+    description="Set a network adapter to NATNetwork mode. VM must be powered off."
 )
 def network_set_nat_network(vm: str, slot: int, nat_network: str,
                             adapter_type: str = "Virtio"):
@@ -1657,14 +1550,40 @@ def network_set_nat_network(vm: str, slot: int, nat_network: str,
         m, name = _find_machine(client, vm, session_token)
         with _locked_session(client, m, session_token, "Write") as machine:
             nic = _call(client, "IMachine_getNetworkAdapter", _this=machine, slot=slot)
-            _call(client, "INetworkAdapter_setAttachmentType", _this=nic,
-                  attachmentType="NATNetwork")
-            _call(client, "INetworkAdapter_setNATNetwork", _this=nic,
-                  natNetwork=nat_network)
-            _call(client, "INetworkAdapter_setAdapterType", _this=nic,
-                  adapterType=adapter_type)
+            if nic is None:
+                nic = _call(client, "IMachine_createNetworkAdapter", _this=machine,
+                           slot=slot, controller="PCI", function=0)
+            _call(client, "INetworkAdapter_setEnabled", _this=nic, enabled=True)
+            _call(client, "INetworkAdapter_setCableConnected", _this=nic, cableConnected=True)
+            _call(client, "INetworkAdapter_setAttachmentType", _this=nic, attachmentType="NATNetwork")
+            _call(client, "INetworkAdapter_setNATNetwork", _this=nic, NATNetwork=nat_network)
+            _call(client, "INetworkAdapter_setAdapterType", _this=nic, adapterType=adapter_type)
             _call(client, "IMachine_saveSettings", _this=machine)
         return f"{name}: NIC {slot} set to NAT Network ({nat_network}), type={adapter_type}."
+    finally:
+        _logoff(client, session_token)
+
+
+@mcp.tool(
+    name="network_set_nat",
+    description="Set a network adapter to NAT mode. VM must be powered off."
+)
+def network_set_nat(vm: str, slot: int, adapter_type: str = "Virtio"):
+    client = _soap_client()
+    session_token = _login(client)
+    try:
+        m, name = _find_machine(client, vm, session_token)
+        with _locked_session(client, m, session_token, "Write") as machine:
+            nic = _call(client, "IMachine_getNetworkAdapter", _this=machine, slot=slot)
+            if nic is None:
+                nic = _call(client, "IMachine_createNetworkAdapter", _this=machine,
+                           slot=slot, controller="PCI", function=0)
+            _call(client, "INetworkAdapter_setEnabled", _this=nic, enabled=True)
+            _call(client, "INetworkAdapter_setCableConnected", _this=nic, cableConnected=True)
+            _call(client, "INetworkAdapter_setAttachmentType", _this=nic, attachmentType="NAT")
+            _call(client, "INetworkAdapter_setAdapterType", _this=nic, adapterType=adapter_type)
+            _call(client, "IMachine_saveSettings", _this=machine)
+        return f"{name}: NIC {slot} set to NAT, type={adapter_type}."
     finally:
         _logoff(client, session_token)
 
@@ -1692,29 +1611,8 @@ def network_set_promisc_mode(vm: str, slot: int, mode: str):
 
 
 @mcp.tool(
-    name="network_set_generic_driver",
-    description="Set the generic Linux driver for a network adapter. "
-                "VM must be powered off."
-)
-def network_set_generic_driver(vm: str, slot: int, driver: str):
-    client = _soap_client()
-    session_token = _login(client)
-    try:
-        m, name = _find_machine(client, vm, session_token)
-        with _locked_session(client, m, session_token, "Write") as machine:
-            nic = _call(client, "IMachine_getNetworkAdapter", _this=machine, slot=slot)
-            _call(client, "INetworkAdapter_setGenericDriver", _this=nic,
-                  genericDriver=driver)
-            _call(client, "IMachine_saveSettings", _this=machine)
-        return f"{name}: NIC {slot} generic driver set to '{driver}'."
-    finally:
-        _logoff(client, session_token)
-
-
-@mcp.tool(
     name="network_set_adapter_type",
-    description="Set the network adapter type (e.g. Virtio, Intel e1000, PCNet) for "
-                "a VM's network adapter. VM must be powered off."
+    description="Set the network adapter type (Virtio, Intel e1000, ...). VM must be powered off."
 )
 def network_set_adapter_type(vm: str, slot: int, adapter_type: str):
     client = _soap_client()
@@ -1779,10 +1677,7 @@ def vm_set_network_mac(vm: str, slot: int = 0, mac_address: str = "auto"):
 
 @mcp.tool(
     name="vm_set_network_enabled",
-    description="Enable or disable a network adapter. VM must be powered off.\n\n"
-                "Note: Disabling an adapter keeps it configured but inactive. "
-                "To effectively remove it, use network_set_attachment_type with "
-                "attachment_type='none'."
+    description="Enable or disable a network adapter. VM must be powered off."
 )
 def vm_set_network_enabled(vm: str, slot: int = 0, enabled: bool = True):
     client = _soap_client()
@@ -1801,9 +1696,6 @@ def vm_set_network_enabled(vm: str, slot: int = 0, enabled: bool = True):
 @mcp.tool(
     name="vm_set_nat_port_forward",
     description="Set NAT port forwarding rule for a VM. VM must be powered off.\n\n"
-                "Supports both NAT and NATNetwork attachment types:\n"
-                "- NATNetwork: Uses INATNetwork_addPortForwardRule\n"
-                "- NAT (regular): Uses INATEngine_addRedirect\n\n"
                 "Parameters:\n"
                 "  host_ip: IP address on the host (usually empty for 'any')\n"
                 "  guest_ip: IP address of the guest VM\n"
@@ -1840,7 +1732,7 @@ def vm_set_nat_port_forward(
                         f"NIC {slot} is NATNetwork but NATNetwork object not found."
                     )
             elif att_type == "NAT":
-                # Regular NAT path: uses INATEngine_addRedirect
+                # Regular NAT path: uses INATEngine_addRedirect (not INATEngine_setRedirects)
                 nat_engine = _call(client, "INetworkAdapter_getNATEngine", _this=nic)
                 if nat_engine:
                     rule_name = f"rule_{host_port}_{guest_port}"
@@ -1906,25 +1798,39 @@ def vm_list_medium_attachments(vm: str):
     try:
         m, name = _find_machine(client, vm, session_token)
         result = []
-        controllers = _call_many(client, "IMachine_getStorageControllers", _this=m)
-        for ctrl in controllers:
-            ctrl_name = _get(client, "IStorageController", "Name", _this=ctrl) or ""
-            ports = _integer(client, "IStorageController", "PortCount", _this=ctrl)
-            for port in range(ports):
-                for device in range(2):
-                    try:
-                        medium = _call(client, "IMachine_getMedium", _this=m,
-                                       name=ctrl_name, controllerPort=port,
-                                       device=device)
-                        if medium:
-                            medium_name = _get(client, "IMedium", "Name", _this=medium) or ""
-                            medium_type = _get(client, "IMedium", "Type", _this=medium) or ""
-                            result.append({
-                                "controller": ctrl_name, "port": port, "device": device,
-                                "medium_name": medium_name, "medium_type": medium_type
-                            })
-                    except VBoxError:
-                        pass
+        
+        # Get medium attachments - returned as zeep objects with __values__ OrderedDict
+        attachments = _call_many(client, "IMachine_getMediumAttachments", _this=m)
+        for att in attachments:
+            # zeep objects store values in __values__ OrderedDict
+            if hasattr(att, '__values__'):
+                vals = att.__values__
+                port = int(vals.get('port', 0))
+                device = int(vals.get('device', 0))
+                att_type = (vals.get('type', '') or '')
+                medium_ref = vals.get('medium', None)
+                controller = (vals.get('controller', '') or '')
+            else:
+                # Fallback for unexpected format
+                port = 0
+                device = 0
+                att_type = ""
+                medium_ref = None
+                controller = ""
+            
+            medium_name = ""
+            medium_type = ""
+            if medium_ref:
+                try:
+                    medium_name = _get(client, "IMedium", "Name", _this=medium_ref) or ""
+                    medium_type = _get(client, "IMedium", "Type", _this=medium_ref) or ""
+                except VBoxError:
+                    pass
+            result.append({
+                "controller": controller, "port": port, "device": device,
+                "medium_name": medium_name, "medium_type": medium_type,
+                "attachment_type": att_type
+            })
         return result
     finally:
         _logoff(client, session_token)
@@ -1982,62 +1888,37 @@ def vm_remove_storage_controller(vm: str, controller_name: str):
 
 
 @mcp.tool(
-    name="vm_set_storage_io_cache",
-    description="Set the host I/O cache for a storage controller. VM must be powered off."
-)
-def vm_set_storage_io_cache(vm: str, controller_name: str, use_host_io_cache: bool):
-    client = _soap_client()
-    session_token = _login(client)
-    try:
-        m, name = _find_machine(client, vm, session_token)
-        with _locked_session(client, m, session_token, "Write") as machine:
-            ctrl = _call(client, "IMachine_getStorageControllerByName", _this=machine,
-                         name=controller_name)
-            if ctrl:
-                _call(client, "IStorageController_setHostIOCache", _this=ctrl,
-                      enabled=use_host_io_cache)
-                _call(client, "IMachine_saveSettings", _this=machine)
-        return (f"{name}: controller '{controller_name}' I/O cache "
-                f"{'enabled' if use_host_io_cache else 'disabled'}.")
-    finally:
-        _logoff(client, session_token)
-
-
-@mcp.tool(
     name="vm_mount_iso",
-    description="Mount an ISO file as a virtual DVD drive. VM must be powered off."
+    description="Mount an ISO file as a virtual DVD drive. Works on running and powered-off VMs."
 )
 def vm_mount_iso(vm: str, iso_path: str, slot: int = 1, controller: str = ""):
     client = _soap_client()
     session_token = _login(client)
     try:
         m, name = _find_machine(client, vm, session_token)
-        with _locked_session(client, m, session_token, "Write") as machine:
+        
+        with _locked_session(client, m, session_token, "Shared") as mutable_machine:
+            # Get controller name
             ctrl_name = controller
             if not ctrl_name:
-                controllers = _call_many(client, "IMachine_getStorageControllers",
-                                         _this=machine)
+                controllers = _call_many(client, "IMachine_getStorageControllers", _this=mutable_machine)
                 if controllers:
                     ctrl = controllers[0]
                     ctrl_name = _call(client, "IStorageController_getName", _this=ctrl)
-
-            # Unmount existing ISO at this port
-            try:
-                _call(client, "IMachine_detachDevice", _this=machine,
-                      name=ctrl_name, controllerPort=slot, device=0)
-            except VBoxError:
-                pass
-
+            
             # Open the ISO as a medium
             medium = _call(client, "IVirtualBox_openMedium", _this=session_token,
                            location=iso_path, deviceType="DVD",
                            accessMode="ReadOnly", forceNewUuid=False)
-
-            # Attach the medium
-            _call(client, "IMachine_attachDevice", _this=machine,
+            
+            # Mount the medium (force=True to replace any existing medium)
+            _call(client, "IMachine_mountMedium", _this=mutable_machine,
                   name=ctrl_name, controllerPort=slot, device=0,
-                  type="DVD", medium=medium)
-            _call(client, "IMachine_saveSettings", _this=machine)
+                  medium=medium, force=True)
+            
+            # Save settings
+            _call(client, "IMachine_saveSettings", _this=mutable_machine)
+        
         return f"{name}: ISO '{iso_path}' mounted on controller '{ctrl_name}' port {slot}."
     finally:
         _logoff(client, session_token)
@@ -2045,28 +1926,143 @@ def vm_mount_iso(vm: str, iso_path: str, slot: int = 1, controller: str = ""):
 
 @mcp.tool(
     name="vm_unmount_iso",
-    description="Unmount (eject) the ISO from a virtual DVD drive. VM must be powered off."
+    description="Unmount (eject) the ISO from a virtual DVD drive. Works on running and powered-off VMs."
 )
 def vm_unmount_iso(vm: str, slot: int = 1, controller: str = ""):
     client = _soap_client()
     session_token = _login(client)
     try:
         m, name = _find_machine(client, vm, session_token)
-        with _locked_session(client, m, session_token, "Write") as machine:
+        
+        with _locked_session(client, m, session_token, "Shared") as mutable_machine:
+            # Get controller name
             ctrl_name = controller
             if not ctrl_name:
-                controllers = _call_many(client, "IMachine_getStorageControllers",
-                                         _this=machine)
+                controllers = _call_many(client, "IMachine_getStorageControllers", _this=mutable_machine)
                 if controllers:
                     ctrl = controllers[0]
                     ctrl_name = _call(client, "IStorageController_getName", _this=ctrl)
-
-            _call(client, "IMachine_detachDevice", _this=machine,
-                  name=ctrl_name, controllerPort=slot, device=0)
-            _call(client, "IMachine_saveSettings", _this=machine)
+            
+            # Unmount the medium
+            _call(client, "IMachine_unmountMedium", _this=mutable_machine,
+                  name=ctrl_name, controllerPort=slot, device=0, force=False)
+            
+            # Save settings
+            _call(client, "IMachine_saveSettings", _this=mutable_machine)
+        
         return f"{name}: ISO ejected from controller '{ctrl_name}' port {slot}."
     finally:
         _logoff(client, session_token)
+
+
+# ======================================================================
+# ALPINE LINUX INSTALLATION
+# ======================================================================
+
+@mcp.tool(
+    name="alpine_install",
+    description="Install Alpine Linux on a VM via serial console."
+                "VM must be powered ON and booted from mounted Alpine ISO!"
+                "Will install, power off the VM and eject ISO."
+)
+def alpine_install(vm: str):
+    """Install Alpine Linux on a VM via serial console."""
+    import pexpect
+
+    hostname = vm.lower()
+    socket_path = f"/workspace/mcp/vms/{vm}"
+
+    try:
+        # Warte bis VM vom ISO gebootet hat und bereit ist (Socket existiert)
+        for i in range(60):
+            if os.path.exists(socket_path):
+                break
+            time.sleep(1)
+        else:
+            raise VBoxError(f"Socket {socket_path} nicht gefunden")
+
+        child = pexpect.spawn(
+            "socat",
+            [f"unix-connect:{socket_path}", "stdio,raw,echo=0"],
+            encoding="utf-8",
+            codec_errors="replace",
+            timeout=1200,  # 20 Minuten
+            searchwindowsize=65536,
+        )
+        def say(child, text):
+            if text:
+                child.sendline(text)
+            else:
+                child.sendline("")
+            time.sleep(0.5)
+
+        def wait_for_shell(tries=10):
+            for i in range(tries):
+                say(child, "echo MARK$((6*7))")
+                result = child.expect([r"MARK42", pexpect.TIMEOUT], timeout=10)
+                if result == 0:
+                    return
+            raise RuntimeError(f"no shell; last output: {(child.before or '')[-300:]!r}")
+
+        # Login
+        child.send("\r")
+        if child.expect([r"login: ", pexpect.TIMEOUT], timeout=60) == 0:
+            say(child, "root")
+        wait_for_shell()
+
+        # Run setup-alpine
+        say(child, 'KEYMAPOPTS="ch ch" setup-alpine')
+
+        # Answer questions
+        STEPS = [
+            (r"Select keyboard layout.*?\[none\] ", "ch"),
+            (r"Select variant.*?", "ch"),
+            (r"system hostname.*?\[localhost\] ", hostname),
+            (r"Which one do you want to initialize\?.*?\[\w+\] ", ""),
+            (r"Ip address for \w+\?.*?\[dhcp\] ", ""),
+            (r"manual network configuration\? \(y/n\) \[n\] ", ""),
+            (r"New password: ", "geheim"),
+            (r"Retype password: ", "geheim"),
+            (r"Which timezone are you in\?.*?\[UTC\] ", "UTC"),
+            (r"HTTP/FTP proxy URL\?.*?\[none\] ", ""),
+            (r"Which NTP client to run\?.*?\[chrony\] ", ""),
+            (r"Enter mirror number or URL: \[1\] ", "1"),
+            (r"Setup a user\?.*?\[no\] ", "no"),
+            (r"Which ssh server\?.*?\[openssh\] ", ""),
+            (r"Allow root ssh login\?.*?\[prohibit-password\] ", "prohibit-password"),
+            (r"Enter ssh key or URL for root.*?\[none\] ", "none"),
+            (r"Which disk\(s\) would you like to use\?.*?\[none\] ", "sda"),
+            (r"How would you like to use it\?.*?\[\?\] ", "sys"),
+            (r"Erase the above disk\(s\) and continue\? \(y/n\) \[n\] ", "y"),
+        ]
+
+        patterns = [p for p, _ in STEPS] + [r"Installation is complete"]
+        try:
+            step = 0
+            while True:
+                i = child.expect(patterns, timeout=300)
+                if i == len(STEPS):
+                    break
+                say(child, STEPS[i][1])
+                step += 1
+                if step > 30:
+                    raise VBoxError("Installation failed: too many steps")
+        except (pexpect.TIMEOUT, pexpect.EOF) as e:
+            raise VBoxError(f"Installation failed: stuck at step {step}, output: {(child.before or '')[-1000:]!r}")
+
+        # Power off
+        say(child, "poweroff")
+        child.expect([pexpect.EOF, pexpect.TIMEOUT], timeout=120)
+        time.sleep(15)
+
+        vm_unmount_iso(vm)
+
+        return f"{vm}: Alpine Linux installed successfully!"
+
+    except Exception as e:
+        raise VBoxError(f"Alpine installation failed: {e}\nDebug: {'\n'.join(debug_log)}")
+    finally:
+        pass
 
 
 # ======================================================================
@@ -2122,7 +2118,11 @@ def console_attach_usb_device(vm: str, usb_filter: str):
     try:
         m, name = _find_machine(client, vm, session_token)
         with _locked_session(client, m, session_token, "Shared") as machine:
-            pass  # USB attach not available in SOAP API
+            # Fix: Use IConsole_attachUSBDevice with device ID from filter
+            console = _get(client, "ISession", "Console", _this=machine)
+            if console:
+                _call(client, "IConsole_attachUSBDevice", _this=console,
+                      id=usb_filter, captureFilename="")
         return f"{name}: USB device '{usb_filter}' attached."
     finally:
         _logoff(client, session_token)
@@ -2138,7 +2138,11 @@ def console_detach_usb_device(vm: str, usb_filter: str):
     try:
         m, name = _find_machine(client, vm, session_token)
         with _locked_session(client, m, session_token, "Shared") as machine:
-            pass  # USB detach not available in SOAP API
+            # Fix: Use IConsole_detachUSBDevice with device ID from filter
+            console = _get(client, "ISession", "Console", _this=machine)
+            if console:
+                _call(client, "IConsole_detachUSBDevice", _this=console,
+                      id=usb_filter)
         return f"{name}: USB device '{usb_filter}' detached."
     finally:
         _logoff(client, session_token)
@@ -2171,7 +2175,7 @@ def console_find_usb_device_by_id(vm: str, vendor_id: str, product_id: str):
 # NETWORK MANAGEMENT (Host-level)
 # ======================================================================
 @mcp.tool(
-    name="vbox_create_hostonly_network",
+    name="create_hostonly_network",
     description="Create a host-only network interface on the host."
 )
 def vbox_create_hostonly_network(name: str):
@@ -2186,7 +2190,7 @@ def vbox_create_hostonly_network(name: str):
 
 
 @mcp.tool(
-    name="vbox_remove_hostonly_network",
+    name="remove_hostonly_network",
     description="Remove a host-only network interface from the host."
 )
 def vbox_remove_hostonly_network(name: str):
@@ -2206,7 +2210,7 @@ def vbox_remove_hostonly_network(name: str):
 
 
 @mcp.tool(
-    name="vbox_create_nat_network",
+    name="create_nat_network",
     description="Create a NAT network in VirtualBox."
 )
 def vbox_create_nat_network(name: str):
@@ -2222,7 +2226,7 @@ def vbox_create_nat_network(name: str):
 
 
 @mcp.tool(
-    name="vbox_remove_nat_network",
+    name="remove_nat_network",
     description="Remove a NAT network from VirtualBox."
 )
 def vbox_remove_nat_network(name: str):
@@ -2242,23 +2246,51 @@ def vbox_remove_nat_network(name: str):
 
 
 @mcp.tool(
-    name="vbox_create_dhcp_server",
-    description="Create a DHCP server for a network."
+    name="create_dhcp_server",
+    description=(
+        "Create a DHCP server for a network. Default values:\n\n"
+        "  server_ip = 192.168.10.1\n"
+        "  netmask   = 255.255.255.0\n"
+        "  lower-ip  = 192.168.10.10\n"
+        "  upper-ip  = 192.168.10.100\n"
+        "  enable    = True"
+    )
 )
-def vbox_create_dhcp_server(network_name: str):
+def vbox_create_dhcp_server(
+    network_name: str,
+    server_ip: str = "192.168.10.1",
+    netmask: str = "255.255.255.0",
+    lower_ip: str = "192.168.10.10",
+    upper_ip: str = "192.168.10.100",
+    enable: bool = True,
+):
     client = _soap_client()
     session_token = _login(client)
     try:
-        progress = _call(client, "IVirtualBox_createDHCPServer", _this=session_token,
-                         network=network_name)
-        _wait_progress(client, progress, timeout=60)
-        return f"DHCP server created for network '{network_name}'."
+        dhcp_server = _call(client, "IVirtualBox_createDHCPServer", _this=session_token,
+                            name=network_name)
+        if dhcp_server is None:
+            raise VBoxError(f"Failed to create DHCP server for network '{network_name}'")
+
+        _call(client, "IDHCPServer_setConfiguration", _this=dhcp_server,
+              IPAddress=server_ip,
+              networkMask=netmask,
+              FromIPAddress=lower_ip,
+              ToIPAddress=upper_ip)
+
+        _call(client, "IDHCPServer_setEnabled", _this=dhcp_server, enabled=enable)
+
+        return (
+            f"DHCP server created for network '{network_name}': "
+            f"server={server_ip}, mask={netmask}, "
+            f"range={lower_ip}-{upper_ip}, enabled={enable}"
+        )
     finally:
         _logoff(client, session_token)
 
 
 @mcp.tool(
-    name="vbox_remove_dhcp_server",
+    name="remove_dhcp_server",
     description="Remove a DHCP server."
 )
 def vbox_remove_dhcp_server(network_name: str):
@@ -2266,7 +2298,7 @@ def vbox_remove_dhcp_server(network_name: str):
     session_token = _login(client)
     try:
         server = _call(client, "IVirtualBox_findDHCPServerByNetworkName",
-                       _this=session_token, network=network_name)
+                       _this=session_token, name=network_name)
         if server is None:
             raise VBoxError(f"DHCP server for '{network_name}' not found")
         _call(client, "IVirtualBox_removeDHCPServer", _this=session_token, server=server)
@@ -2276,7 +2308,7 @@ def vbox_remove_dhcp_server(network_name: str):
 
 
 @mcp.tool(
-    name="list_all_iso_images",
+    name="list_iso_images",
     description="List all available ISO/DVD images known to VirtualBox with details.",
     annotations={"readOnlyHint": True}
 )
