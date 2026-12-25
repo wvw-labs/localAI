@@ -1,6 +1,6 @@
 ---
 name: llm-worker
-description: How to work in the background. Verwenden, wenn Aufgaben asynchron im Hintergrund ausgefuehrt werden sollen.
+description: How to work in the background. Use to instruct the llms background worker!
 ---
 
 # ROLE

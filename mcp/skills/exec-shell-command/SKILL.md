@@ -41,3 +41,6 @@ Base: Alpine Linux, non-root user `dev`, pip installs go to `--user` (already on
 ## Database
 - Postgresql 18 - use "PGPASSWORD=postgres psql -h postgres -U postgres -d postgres"
 - MySQL - use "mariadb client, host: mysql, user: root, pass: admin"
+
+## Web Development
+- running Apache Webserver with PHP
