@@ -414,12 +414,11 @@ In den folgenden Abschnitten wird Schritt für Schritt eine Docker Compose Umgeb
 │   └── Dockerfile
 ├── llamAmpere-custom                                   # git clone des llamAmpere Repos
 ├── mcp                                                 # Konfiguration & eigene stdio-MCP-Server via /tools-Endpunkt
-│   ├── ccc.py
-│   ├── llms.py
 │   ├── mcp.json                                        # Konfiguration der MCP-Server für den llama-server
-│   ├── skills.py
-│   ├── skills                                          # Skills als Markdown-Dateien
-│   └── virtualbox.py
+│   ├── ccc/                                            # MCP-Server: media.ccc.de-Suche (eigene README)
+│   ├── llms/                                           # MCP-Server: autonome Agent-Aufgaben (eigene README)
+│   ├── skills/                                         # MCP-Server + Skills als Markdown-Dateien (eigene README)
+│   └── virtualbox/                                     # MCP-Server: VirtualBox-SOAP inkl. WSDL (eigene README)
 ├── models                                              # Empfehlung: Eigenes Unterverzeichnis pro Modell
 │   ├── Qwen4                                           # JakeATX Qwen4-35B-A3B 24GB, wie in der compose.yaml
 │   │   ├── Swift-Qwen4-35B-A3B-Uncensored-Heretic-ATX-AI4.6-24GB.gguf   # Hauptmodell
@@ -995,7 +994,7 @@ Jeder Eintrag beschreibt einen Server mit Startbefehl und Zeitlimit:
 ```json
 "ccc": {
     "command": "/usr/bin/python3",
-    "args": ["/mcp/ccc.py"],
+    "args": ["/mcp/ccc/ccc.py"],
     "timeout_ms": 30000
 }
 ```
@@ -1004,10 +1003,12 @@ Die Zeitlimits müssen zu den Werkzeugen passen: `ask_qwen` im `llms`-Server gib
 
 Im Projekt sind fünf Server vorkonfiguriert:
 
-- **ccc** (`mcp/ccc.py`) — durchsucht media.ccc.de nach Tech-Vorträgen des Chaos Computer Club.
-- **skills** (`mcp/skills.py`) — macht die Skills aus `mcp/skills` als Werkzeug verfügbar. Jedes Skill ist eine Markdown-Datei mit Anleitung, die das Modell bei passenden Aufgaben nachschlägt. Zusätzliche Skills aus dem Anthropic-Repo installiert `install-skills.sh -d mcp/skills` (siehe Kapitel „Hilfsskripte").
-- **llms** (`mcp/llms.py`) — startet autonomous Agent-Aufgaben abseits des laufenden Chats. Ein Worker-Prozess führt das Modell mit Tools bis zur endgültigen Antwort und legt den Zustand als JSON pro Aufgabe ab, überlebt also auch einen Neustart des MCP-Servers.
-- **virtualbox** (`mcp/virtualbox.py`) — spricht die VirtualBox SOAP-API an, um VMs zu verwalten. URL und Zugangsdaten werden als Umgebungsvariablen übergeben.
+Jeder Server liegt in einem eigenen Ordner mit dem Servernamen und hat eine kurze README mit den wichtigsten Infos:
+
+- **ccc** (`mcp/ccc/`) — durchsucht media.ccc.de nach Tech-Vorträgen des Chaos Computer Club.
+- **skills** (`mcp/skills/`) — macht die Skills aus `mcp/skills` als Werkzeug verfügbar. Jedes Skill ist ein Unterordner mit `SKILL.md`, die das Modell bei passenden Aufgaben nachschlägt. Zusätzliche Skills aus dem Anthropic-Repo installiert `install-skills.sh -d mcp/skills` (siehe Kapitel „Hilfsskripte").
+- **llms** (`mcp/llms/`) — startet autonome Agent-Aufgaben abseits des laufenden Chats. Ein Worker-Prozess führt das Modell mit Tools bis zur endgültigen Antwort und legt den Zustand als JSON pro Aufgabe ab, überlebt also auch einen Neustart des MCP-Servers.
+- **virtualbox** (`mcp/virtualbox/`) — spricht die VirtualBox SOAP-API an, um VMs zu verwalten. URL und Zugangsdaten werden als Umgebungsvariablen übergeben, das WSDL liegt im selben Ordner.
 - **lightpanda** — der Headless-Browser, der fest im llama-Image installiert ist (`lightpanda mcp`). Er ist speziell für den KI-Einsatz gebaut und liefert Seiten als sauberes Markdown.
 
 Die eigenen Python-Server nutzen das `mcp`-Paket, das im llama-Image per pip installiert wird.
